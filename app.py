@@ -11,22 +11,18 @@ from io import BytesIO
 from dotenv import load_dotenv
 from extractor import extract_text
 from model_builder import build_model, create_embedding
+from local_llm import DEFAULT_LOCAL_MODEL, generate_answer, load_local_llm
 from sklearn.metrics.pairwise import cosine_similarity
-from groq import Groq
 
 load_dotenv()
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-client = Groq(api_key=GROQ_API_KEY)
 LOGO_ICON_URL = "https://img.icons8.com/?size=100&id=vrSyrcgYoUsG&format=png&color=000000"
 ASK_ICON_URL = "https://img.icons8.com/?size=100&id=67444&format=png&color=000000"
 
-# Prefer higher daily quota models first, then fall back automatically.
-MODEL_CANDIDATES = [
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
-    "mixtral-8x7b-32768",
-]
+
+@st.cache_resource(show_spinner=False)
+def get_local_llm(model_name=DEFAULT_LOCAL_MODEL):
+    return load_local_llm(model_name)
 
 if "documents" not in st.session_state:
     st.session_state.documents = []
@@ -1483,89 +1479,40 @@ else:
                 key_prefix=f"live_{active_doc['id']}_{len(history)}",
             )
 
-            progress.update(label="Generating answer", state="running", expanded=False)
-
-            combined_context = "\n\n".join(
-                [f"Context {i + 1}:\n{chunk}" for i, chunk in enumerate(context_chunks)]
+            progress.update(
+                label="Loading local LLM (first run downloads model once)",
+                state="running",
+                expanded=False,
             )
 
-            prompt = f"""
-You are an expert AI assistant.
-
-Your task is to answer the user's question using ONLY the information provided in the document context below.
-Do NOT use external knowledge or assumptions.
-
-Answer Guidelines:
-- Be accurate, insightful, and well-explained
-- Prefer a polished answer with short section headings
-- Use bullets for lists, but write natural explanatory sentences when needed
-- Include concrete details from the context (names, skills, numbers, timelines) where relevant
-- Keep it readable and engaging, not robotic
-- Do not add information not present in the context
-
-If the answer cannot be found in the context, reply exactly with:
-"I don't know based on the provided document."
-
-====================
-DOCUMENT CONTEXT:
-{combined_context}
-====================
-
-User Question:
-{user_question}
-
-Structured Answer:
-"""
-
             placeholder = st.empty()
-            
-            max_retries = 3
-            retry_delay = 2
             final_answer = None
 
-            for model_name in MODEL_CANDIDATES:
-                for attempt in range(max_retries):
-                    try:
-                        response = client.chat.completions.create(
-                            model=model_name,
-                            messages=[
-                                {
-                                    "role": "user",
-                                    "content": prompt,
-                                }
-                            ],
-                            temperature=0.55,
-                            max_tokens=1400,
-                        )
-                        final_answer = (response.choices[0].message.content or "").strip()
-                        break
-                    except Exception as e:
-                        error_str = str(e)
-                        if "429" in error_str or "rate" in error_str.lower():
-                            if attempt < max_retries - 1:
-                                time.sleep(retry_delay)
-                                retry_delay *= 2
-                        else:
-                            final_answer = f"Groq API Error: {e}"
-                            break
+            try:
+                tokenizer, llm_model, llm_device, _loaded_model = get_local_llm()
+                progress.update(
+                    label="Generating answer locally",
+                    state="running",
+                    expanded=False,
+                )
+                final_answer = generate_answer(
+                    question=user_question,
+                    context_chunks=context_chunks,
+                    tokenizer=tokenizer,
+                    model=llm_model,
+                    device=llm_device,
+                )
+            except Exception as e:
+                final_answer = f"Local LLM Error: {e}"
 
-                if final_answer:
-                    break
-
-                # Reset backoff for next model candidate.
-                retry_delay = 2
-
-            if final_answer is None:
-                final_answer = "🚫 API rate limit exceeded across available models. Please try again later."
-            
-            if final_answer == "":
+            if not final_answer:
                 final_answer = "Unexpected empty response. Please try again."
 
             typed_text = ""
             for char in final_answer:
                 typed_text += char
                 placeholder.markdown(f"{typed_text}▋")
-                time.sleep(0.008)
+                time.sleep(0.004)
 
             placeholder.markdown(final_answer)
             progress.update(label="Answer ready", state="complete", expanded=False)
